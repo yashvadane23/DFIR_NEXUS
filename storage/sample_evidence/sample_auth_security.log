@@ -1,0 +1,3 @@
+2026-11-30T08:12:11Z INFO sshd Failed password for admin from 203.0.113.45 port 52411
+2026-11-30T08:12:19Z WARN sshd Accepted publickey for svc_backup from 198.51.100.12
+2026-11-30T08:14:02Z ALERT auditd Archive created: /tmp/exfil_staging.zip
