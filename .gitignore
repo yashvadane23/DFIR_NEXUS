@@ -10,3 +10,37 @@ storage/cases/
 storage/quarantine/
 *.pem
 *.key
+
+# Sensitive configuration
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Database
+*.db
+*.db-shm
+*.db-wal
+
+# Secrets and keys
+storage/keys/*
+!storage/keys/.gitkeep
+*.pem
+*.key
+
+# Forensic evidence and case data
+storage/cases/
+storage/quarantine/
+storage/sample_evidence/
+
+# Generated frontend files
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+
+# Dependencies
+node_modules/

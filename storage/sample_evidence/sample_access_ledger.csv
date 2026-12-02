@@ -1,3 +1,0 @@
-timestamp_utc,username,source_ip,action,status
-2026-11-30T09:00:00Z,jdoe,10.10.4.22,VPN_LOGIN,SUCCESS
-2026-11-30T09:15:30Z,jdoe,10.10.4.22,EXPORT_FINANCE_DB,FLAGGED
