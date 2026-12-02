@@ -1,46 +1,41 @@
-﻿.env
-.env.*
-!.env.example
-node_modules/
-.venv/
-venv/
-__pycache__/
-*.pyc
-storage/cases/
-storage/quarantine/
-*.pem
-*.key
-
-# Sensitive configuration
 .env
 .env.*
 !.env.example
 
 # Python
-__pycache__/
-*.pyc
 .venv/
 venv/
+__pycache__/
+*.pyc
+.pytest_cache/
 
-# Database
+# SQLite
 *.db
 *.db-shm
 *.db-wal
 
-# Secrets and keys
-storage/keys/*
-!storage/keys/.gitkeep
-*.pem
-*.key
-
-# Forensic evidence and case data
-storage/cases/
-storage/quarantine/
-storage/sample_evidence/
-
-# Generated frontend files
-frontend/dist/
-frontend/tsconfig.tsbuildinfo
-
-# Dependencies
+# Node
 node_modules/
+dist/
+*.tsbuildinfo
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Forensic evidence
+evidence/
+uploads/
+cases/
+*.pcap
+*.mem
+*.dd
+*.E01
+
+# DFIR security
+storage/keys/.dev_jwt_secret
+storage/sample_evidence/
+storage/evidence/
