@@ -249,10 +249,14 @@ def preview_evidence(
     if not work_path.exists():
         raise HTTPException(status_code=404, detail="Working copy unavailable.")
 
+    if ev.mime_type == "image/svg+xml" or ev.extension == ".svg":
+        # Never render untrusted SVG inline as active markup (prevents stored XSS)
+        raw = work_path.read_bytes()[:65536]
+        return {"preview_type": "text", "content": raw.decode("utf-8", errors="replace")}
     if ev.category == "Images" or ev.mime_type.startswith("image/"):
-        return FileResponse(work_path, media_type=ev.mime_type)
+        return FileResponse(work_path, media_type=ev.mime_type, headers={"X-Content-Type-Options": "nosniff"})
     if ev.mime_type == "application/pdf":
-        return FileResponse(work_path, media_type="application/pdf")
+        return FileResponse(work_path, media_type="application/pdf", headers={"X-Content-Type-Options": "nosniff"})
     if ev.category == "Text" or ev.mime_type.startswith("text/"):
         raw = work_path.read_bytes()[:65536]
         return {"preview_type": "text", "content": raw.decode("utf-8", errors="replace")}
@@ -290,7 +294,12 @@ def download_evidence(
         resource_id=ev.evidence_uid,
     )
     db.commit()
-    return FileResponse(path=work_path, filename=ev.original_filename, media_type=ev.mime_type)
+    return FileResponse(
+        path=work_path,
+        filename=ev.original_filename,
+        media_type=ev.mime_type,
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.post("/{evidence_id}/decrypt")

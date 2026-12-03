@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
   Archive,
@@ -16,10 +17,12 @@ import { useAuth } from "../contexts/AuthContext";
 
 export const CasesPage: React.FC = () => {
   const { user } = useAuth();
+  const [searchParams] = useSearchParams();
   const canEdit = user?.role === "Administrator" || user?.role === "Investigator";
 
   const [cases, setCases] = useState<CaseItem[]>([]);
   const [selectedCase, setSelectedCase] = useState<CaseItem | null>(null);
+  const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const [statusFilter, setStatusFilter] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -46,7 +49,11 @@ export const CasesPage: React.FC = () => {
       const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
       const res = await apiRequest<{ items: CaseItem[] }>(`/cases${qs}`);
       setCases(res.items);
-      if (selectedCase) {
+      const highlightId = searchParams.get("highlight");
+      if (highlightId) {
+        const hit = res.items.find((c) => String(c.id) === highlightId);
+        if (hit) setSelectedCase(hit);
+      } else if (selectedCase) {
         const updated = res.items.find((c) => c.id === selectedCase.id);
         if (updated) setSelectedCase(updated);
       }
@@ -110,6 +117,7 @@ export const CasesPage: React.FC = () => {
       });
       setMessage(`Pipeline completed for ${res.uploaded_count} evidence file(s) in ${selectedCase.case_code}.`);
       setUploadFiles(null);
+      if (uploadInputRef.current) uploadInputRef.current.value = "";
       setUploadEncPassword("");
       await loadCases();
     } catch (err: unknown) {
@@ -379,6 +387,7 @@ export const CasesPage: React.FC = () => {
                       <Upload className="h-3.5 w-3.5 text-[#DC143C]" /> Single-Click Evidence Ingestion
                     </h3>
                     <input
+                      ref={uploadInputRef}
                       type="file"
                       multiple
                       required

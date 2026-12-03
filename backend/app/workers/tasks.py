@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Dict, Any
 
-from app.audit.service import append_audit_log, append_chain_of_custody
+from app.audit.service import audit_chain_lock, append_audit_log, append_chain_of_custody
 from app.database.session import SessionLocal
 from app.forensic_engine.pipeline import process_single_evidence_file
 from app.models.auth import User
@@ -49,17 +49,18 @@ def execute_queued_case(queue_id: int, staged_files: List[Dict[str, str]], user_
 
             staged_path = Path(item["staged_path"])
             original_name = item["original_filename"]
-            process_single_evidence_file(
-                db,
-                case=case,
-                uploader=user,
-                staged_file_path=staged_path,
-                original_filename=original_name,
-                create_zip=create_zip,
-            )
-            processed_count += 1
-            queue_item.processed_files = processed_count
-            db.commit()
+            with audit_chain_lock:
+                process_single_evidence_file(
+                    db,
+                    case=case,
+                    uploader=user,
+                    staged_file_path=staged_path,
+                    original_filename=original_name,
+                    create_zip=create_zip,
+                )
+                processed_count += 1
+                queue_item.processed_files = processed_count
+                db.commit()
 
         case.status = "Completed"
         case.completed_at = datetime.now(timezone.utc)
@@ -70,8 +71,9 @@ def execute_queued_case(queue_id: int, staged_files: List[Dict[str, str]], user_
         # Automatically generate Case Certificate upon completion
         from app.certificates.generator import issue_case_certificate
 
-        issue_case_certificate(db, case=case, issuer=user)
-        db.commit()
+        with audit_chain_lock:
+            issue_case_certificate(db, case=case, issuer=user)
+            db.commit()
 
         return {"status": "completed", "case_code": case.case_code, "processed_files": processed_count}
 
@@ -95,17 +97,18 @@ def execute_queued_case(queue_id: int, staged_files: List[Dict[str, str]], user_
                     details_json={"attempts": queue_item.attempts},
                 )
             )
-            append_audit_log(
-                db,
-                user_id=user_id,
-                username="worker",
-                action="BULK_CASE_FAILED",
-                resource_type="case",
-                resource_id=str(queue_item.case_id),
-                status="error",
-                details={"error": str(exc)},
-            )
-            db.commit()
+            with audit_chain_lock:
+                append_audit_log(
+                    db,
+                    user_id=user_id,
+                    username="worker",
+                    action="BULK_CASE_FAILED",
+                    resource_type="case",
+                    resource_id=str(queue_item.case_id),
+                    status="error",
+                    details={"error": str(exc)},
+                )
+                db.commit()
         return {"status": "failed", "queue_id": queue_id, "error": str(exc)}
     finally:
         db.close()

@@ -20,24 +20,38 @@ export const TimelinePage: React.FC = () => {
   const [cases, setCases] = useState<CaseItem[]>([]);
   const [caseId, setCaseId] = useState<string>("");
   const [macbFilter, setMacbFilter] = useState("");
+  const [evidenceTypeFilter, setEvidenceTypeFilter] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [events, setEvents] = useState<TimelineRow[]>([]);
   const [anomalyCount, setAnomalyCount] = useState(0);
+  const [errMsg, setErrMsg] = useState("");
 
   useEffect(() => {
-    apiRequest<{ items: CaseItem[] }>("/cases?limit=200").then((r) => {
-      setCases(r.items);
-      if (r.items.length > 0) setCaseId(String(r.items[0].id));
-    });
+    apiRequest<{ items: CaseItem[] }>("/cases?limit=200")
+      .then((r) => {
+        setCases(r.items);
+        if (r.items.length > 0) setCaseId(String(r.items[0].id));
+      })
+      .catch((err) => setErrMsg(err instanceof Error ? err.message : "Failed to load cases."));
   }, []);
 
   useEffect(() => {
     if (!caseId) return;
-    const qs = macbFilter ? `?macb_flag=${encodeURIComponent(macbFilter)}` : "";
-    apiRequest<{ events: TimelineRow[]; anomaly_count: number }>(`/timeline/case/${caseId}${qs}`).then((r) => {
-      setEvents(r.events);
-      setAnomalyCount(r.anomaly_count);
-    });
-  }, [caseId, macbFilter]);
+    setErrMsg("");
+    const params = new URLSearchParams();
+    if (macbFilter) params.set("macb_flag", macbFilter);
+    if (evidenceTypeFilter) params.set("evidence_type", evidenceTypeFilter);
+    if (dateFrom) params.set("date_from", dateFrom);
+    if (dateTo) params.set("date_to", dateTo);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    apiRequest<{ events: TimelineRow[]; anomaly_count: number }>(`/timeline/case/${caseId}${qs}`)
+      .then((r) => {
+        setEvents(r.events);
+        setAnomalyCount(r.anomaly_count);
+      })
+      .catch((err) => setErrMsg(err instanceof Error ? err.message : "Failed to load timeline."));
+  }, [caseId, macbFilter, evidenceTypeFilter, dateFrom, dateTo]);
 
   return (
     <div className="space-y-6">
@@ -78,6 +92,28 @@ export const TimelinePage: React.FC = () => {
           <option value="SYSTEM">SYSTEM — Ingestion</option>
         </select>
 
+        <select value={evidenceTypeFilter} onChange={(e) => setEvidenceTypeFilter(e.target.value)} className="glass-input rounded-xl px-3 py-2 text-xs">
+          <option value="">All Evidence Types</option>
+          {["Images", "Excel", "PDF", "PowerPoint", "Voice / Audio", "Text", "Video", "Archives", "Other / Unknown"].map((cat) => (
+            <option key={cat} value={cat}>{cat}</option>
+          ))}
+        </select>
+
+        <input
+          type="date"
+          value={dateFrom}
+          onChange={(e) => setDateFrom(e.target.value)}
+          aria-label="Date from"
+          className="glass-input rounded-xl px-3 py-2 text-xs"
+        />
+        <input
+          type="date"
+          value={dateTo}
+          onChange={(e) => setDateTo(e.target.value)}
+          aria-label="Date to"
+          className="glass-input rounded-xl px-3 py-2 text-xs"
+        />
+
         <div className="ml-auto text-xs flex items-center gap-3">
           <span>Events: <strong>{events.length}</strong></span>
           <span className={anomalyCount > 0 ? "text-[#DC143C] font-bold" : "text-[#B59CA6]"}>
@@ -85,6 +121,12 @@ export const TimelinePage: React.FC = () => {
           </span>
         </div>
       </GlassCard>
+
+      {errMsg && (
+        <div className="rounded-xl bg-[#DC143C]/20 border border-[#DC143C] px-4 py-2.5 text-xs text-red-200">
+          {errMsg}
+        </div>
+      )}
 
       <GlassCard hover={false}>
         <div className="space-y-4">

@@ -354,3 +354,60 @@ def test_05_tools_learning_telemetry_and_audit_chain(client):
     aud = client.get("/api/v1/custody/audit-logs", headers=hdr)
     assert aud.status_code == 200
     assert aud.json()["chain_valid"] is True
+
+
+def test_06_security_regressions_and_concurrent_audit_integrity(client):
+    hdr = _login_admin(client)
+
+    # 1. SVG Stored XSS protection on preview endpoint
+    c_res = client.post("/api/v1/cases", headers=hdr, json={"title": "SVG XSS Guard Case"})
+    assert c_res.status_code == 201
+    case_id = c_res.json()["id"]
+
+    svg_payload = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    up = client.post(
+        f"/api/v1/evidence/upload/{case_id}",
+        headers=hdr,
+        files=[("files", ("payload.svg", svg_payload, "image/svg+xml"))],
+    )
+    assert up.status_code == 200
+    svg_id = up.json()["items"][0]["id"]
+    prev = client.get(f"/api/v1/evidence/{svg_id}/preview", headers=hdr)
+    assert prev.status_code == 200
+    assert prev.headers["content-type"].startswith("application/json")
+    assert prev.json()["preview_type"] == "text"
+
+    # 2. Invalid ISO date_from on timeline returns 400 (not 500)
+    bad_tl = client.get(f"/api/v1/timeline/case/{case_id}?date_from=not-a-date", headers=hdr)
+    assert bad_tl.status_code == 400
+
+    # 3. Invalid ZIP upload in bulk returns 400 cleanly
+    bad_zip = client.post(
+        "/api/v1/bulk/upload",
+        headers=hdr,
+        data={"mode": "zip_folders"},
+        files=[("files", ("corrupt.zip", b"NOT_A_VALID_ZIP", "application/zip"))],
+    )
+    assert bad_zip.status_code == 400
+
+    # 4. Concurrent bulk workers (concurrency=4) preserve linear AuditLog hash chain
+    manifest = {
+        "cases": [
+            {"title": f"Concurrent Case {i}", "filename": f"c_{i}.txt", "content_text": f"event {i}"}
+            for i in range(8)
+        ],
+        "concurrency": 4,
+    }
+    sub = client.post("/api/v1/bulk/submit-manifest", headers=hdr, json=manifest)
+    assert sub.status_code == 200
+    batch_id = sub.json()["batch_id"]
+    for _ in range(40):
+        st = client.get(f"/api/v1/bulk/status?batch_id={batch_id}", headers=hdr).json()
+        if st["metrics"]["completed"] == 8:
+            break
+        time.sleep(0.2)
+    assert st["metrics"]["completed"] == 8
+
+    aud = client.get("/api/v1/custody/audit-logs", headers=hdr)
+    assert aud.status_code == 200
+    assert aud.json()["chain_valid"] is True

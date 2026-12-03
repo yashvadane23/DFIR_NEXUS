@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Award, Ban, CheckCircle2, Download, QrCode } from "lucide-react";
 import { GlassCard } from "../components/GlassCard";
 import { apiRequest, downloadWithAuth } from "../services/api";
@@ -23,53 +24,83 @@ interface CertItem {
 
 export const CertificatesPage: React.FC = () => {
   const { user } = useAuth();
+  const [searchParams] = useSearchParams();
   const isAdmin = user?.role === "Administrator";
   const canIssue = isAdmin || user?.role === "Investigator";
 
   const [certs, setCerts] = useState<CertItem[]>([]);
   const [cases, setCases] = useState<CaseItem[]>([]);
   const [selectedCaseId, setSelectedCaseId] = useState("");
-  const [verifyQuery, setVerifyQuery] = useState("");
+  const [verifyQuery, setVerifyQuery] = useState(searchParams.get("verify") || "");
   const [verifyResult, setVerifyResult] = useState<Record<string, unknown> | null>(null);
   const [revokeReason, setRevokeReason] = useState("");
   const [revokingUid, setRevokingUid] = useState<string | null>(null);
+  const [errMsg, setErrMsg] = useState("");
 
   const loadData = async () => {
-    const [certRes, caseRes] = await Promise.all([
-      apiRequest<{ items: CertItem[] }>("/certificates"),
-      apiRequest<{ items: CaseItem[] }>("/cases?limit=200"),
-    ]);
-    setCerts(certRes.items);
-    setCases(caseRes.items);
-    if (!selectedCaseId && caseRes.items.length > 0) setSelectedCaseId(String(caseRes.items[0].id));
+    try {
+      const [certRes, caseRes] = await Promise.all([
+        apiRequest<{ items: CertItem[] }>("/certificates"),
+        apiRequest<{ items: CaseItem[] }>("/cases?limit=200"),
+      ]);
+      setCerts(certRes.items);
+      setCases(caseRes.items);
+      if (!selectedCaseId && caseRes.items.length > 0) setSelectedCaseId(String(caseRes.items[0].id));
+    } catch (err: unknown) {
+      setErrMsg(err instanceof Error ? err.message : "Failed to load certificates.");
+    }
+  };
+
+  const runVerification = async (query: string) => {
+    if (!query.trim()) return;
+    setErrMsg("");
+    try {
+      const res = await apiRequest<Record<string, unknown>>(`/certificates/verify/${encodeURIComponent(query.trim())}`);
+      setVerifyResult(res);
+    } catch (err: unknown) {
+      setErrMsg(err instanceof Error ? err.message : "Certificate verification failed.");
+    }
   };
 
   useEffect(() => {
     loadData();
-  }, []);
+    const initialVerify = searchParams.get("verify");
+    if (initialVerify) {
+      setVerifyQuery(initialVerify);
+      runVerification(initialVerify);
+    }
+  }, [searchParams]);
 
   const handleIssue = async () => {
     if (!selectedCaseId) return;
-    await apiRequest(`/certificates/generate/${selectedCaseId}`, { method: "POST" });
-    await loadData();
+    setErrMsg("");
+    try {
+      await apiRequest(`/certificates/generate/${selectedCaseId}`, { method: "POST" });
+      await loadData();
+    } catch (err: unknown) {
+      setErrMsg(err instanceof Error ? err.message : "Failed to issue certificate.");
+    }
   };
 
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!verifyQuery.trim()) return;
-    const res = await apiRequest<Record<string, unknown>>(`/certificates/verify/${encodeURIComponent(verifyQuery.trim())}`);
-    setVerifyResult(res);
+    await runVerification(verifyQuery);
   };
 
   const handleRevoke = async (uid: string) => {
     if (!revokeReason.trim()) return;
-    await apiRequest(`/certificates/${uid}/revoke`, {
-      method: "POST",
-      body: JSON.stringify({ reason: revokeReason }),
-    });
-    setRevokingUid(null);
-    setRevokeReason("");
-    await loadData();
+    setErrMsg("");
+    try {
+      await apiRequest(`/certificates/${uid}/revoke`, {
+        method: "POST",
+        body: JSON.stringify({ reason: revokeReason }),
+      });
+      setRevokingUid(null);
+      setRevokeReason("");
+      await loadData();
+    } catch (err: unknown) {
+      setErrMsg(err instanceof Error ? err.message : "Failed to revoke certificate.");
+    }
   };
 
   return (
@@ -82,6 +113,12 @@ export const CertificatesPage: React.FC = () => {
           Automatically issued upon case completion with QR verification, SHA-256 reference, and Ed25519 signature
         </p>
       </div>
+
+      {errMsg && (
+        <div className="rounded-xl bg-[#DC143C]/20 border border-[#DC143C] px-4 py-2.5 text-xs text-red-200">
+          {errMsg}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <GlassCard hover={false}>
@@ -163,7 +200,11 @@ export const CertificatesPage: React.FC = () => {
               </div>
               <div className="flex gap-2">
                 <button
-                  onClick={() => downloadWithAuth(`/certificates/${c.certificate_uid}/download`, `${c.certificate_uid}.pdf`)}
+                  onClick={() =>
+                    downloadWithAuth(`/certificates/${c.certificate_uid}/download`, `${c.certificate_uid}.pdf`).catch((err) =>
+                      setErrMsg(err instanceof Error ? err.message : "Download failed.")
+                    )
+                  }
                   className="btn-crimson px-3 py-2 rounded-xl text-xs inline-flex items-center gap-1.5"
                 >
                   <Download className="h-3.5 w-3.5" /> PDF Certificate

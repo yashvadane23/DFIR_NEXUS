@@ -1,61 +1,101 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Download, Eye, FileSpreadsheet, LockOpen, Search, ShieldAlert } from "lucide-react";
 import { GlassCard } from "../components/GlassCard";
 import { API_BASE, apiRequest, downloadWithAuth, getAuthToken } from "../services/api";
 import { CaseItem, EvidenceItem } from "../types";
 
 export const EvidenceManagerPage: React.FC = () => {
+  const [searchParams] = useSearchParams();
+  const initialSearch = searchParams.get("search") || "";
+
   const [evidence, setEvidence] = useState<EvidenceItem[]>([]);
   const [cases, setCases] = useState<CaseItem[]>([]);
   const [caseFilter, setCaseFilter] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("");
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialSearch);
   const [selected, setSelected] = useState<EvidenceItem | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [previewPdfUrl, setPreviewPdfUrl] = useState<string | null>(null);
   const [decryptKey, setDecryptKey] = useState("");
   const [decryptMode, setDecryptMode] = useState<"password" | "recovery_key">("password");
   const [msg, setMsg] = useState("");
+  const activeBlobUrlRef = useRef<string | null>(null);
 
-  const loadData = async () => {
-    const params = new URLSearchParams();
-    if (caseFilter) params.set("case_id", caseFilter);
-    if (categoryFilter) params.set("category", categoryFilter);
-    if (search.trim()) params.set("search", search.trim());
-    const [evRes, caseRes] = await Promise.all([
-      apiRequest<{ items: EvidenceItem[] }>(`/evidence?${params.toString()}`),
-      apiRequest<{ items: CaseItem[] }>("/cases?limit=200"),
-    ]);
-    setEvidence(evRes.items);
-    setCases(caseRes.items);
+  const revokePreviewUrl = () => {
+    if (activeBlobUrlRef.current) {
+      URL.revokeObjectURL(activeBlobUrlRef.current);
+      activeBlobUrlRef.current = null;
+    }
   };
 
   useEffect(() => {
-    loadData();
-  }, [caseFilter, categoryFilter]);
+    return () => revokePreviewUrl();
+  }, []);
+
+  const loadData = useCallback(async (searchOverride?: string) => {
+    try {
+      const qVal = searchOverride !== undefined ? searchOverride : search;
+      const params = new URLSearchParams();
+      if (caseFilter) params.set("case_id", caseFilter);
+      if (categoryFilter) params.set("category", categoryFilter);
+      if (qVal.trim()) params.set("search", qVal.trim());
+      const [evRes, caseRes] = await Promise.all([
+        apiRequest<{ items: EvidenceItem[] }>(`/evidence?${params.toString()}`),
+        apiRequest<{ items: CaseItem[] }>("/cases?limit=200"),
+      ]);
+      setEvidence(evRes.items);
+      setCases(caseRes.items);
+    } catch (err: unknown) {
+      setMsg(err instanceof Error ? err.message : "Failed to load evidence.");
+    }
+  }, [caseFilter, categoryFilter, search]);
+
+  useEffect(() => {
+    const paramSearch = searchParams.get("search") || "";
+    if (paramSearch && paramSearch !== search) {
+      setSearch(paramSearch);
+      loadData(paramSearch);
+    } else {
+      loadData();
+    }
+  }, [caseFilter, categoryFilter, searchParams]);
 
   const handlePreview = async (item: EvidenceItem) => {
+    revokePreviewUrl();
     setSelected(item);
     setPreviewText(null);
     setPreviewImageUrl(null);
+    setPreviewPdfUrl(null);
     setMsg("");
     try {
       const token = getAuthToken();
       const res = await fetch(`${API_BASE}/evidence/${item.id}/preview`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
+      if (!res.ok) {
+        throw new Error(`Preview failed (${res.status})`);
+      }
       const ct = res.headers.get("content-type") || "";
       if (ct.includes("application/json")) {
         const j = await res.json();
         setPreviewText(j.content || j.message);
       } else if (ct.startsWith("image/")) {
         const blob = await res.blob();
-        setPreviewImageUrl(URL.createObjectURL(blob));
+        const url = URL.createObjectURL(blob);
+        activeBlobUrlRef.current = url;
+        setPreviewImageUrl(url);
+      } else if (ct.includes("application/pdf")) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        activeBlobUrlRef.current = url;
+        setPreviewPdfUrl(url);
       } else {
         setPreviewText(`Binary preview available via download (${ct}).`);
       }
-    } catch {
-      setPreviewText("Unable to preview file.");
+    } catch (err: unknown) {
+      setPreviewText(err instanceof Error ? err.message : "Unable to preview file.");
     }
   };
 
@@ -104,7 +144,11 @@ export const EvidenceManagerPage: React.FC = () => {
         </div>
 
         <button
-          onClick={() => downloadWithAuth("/evidence/export-inventory", "dfir_nexus_evidence_inventory.csv")}
+          onClick={() =>
+            downloadWithAuth("/evidence/export-inventory", "dfir_nexus_evidence_inventory.csv").catch((err) =>
+              setMsg(err instanceof Error ? err.message : "Export failed.")
+            )
+          }
           className="btn-ash px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-2"
         >
           <FileSpreadsheet className="h-4 w-4 text-[#DC143C]" /> Export Inventory CSV
@@ -113,16 +157,21 @@ export const EvidenceManagerPage: React.FC = () => {
 
       {/* Filters */}
       <GlassCard hover={false} className="p-4">
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-          <div className="relative md:col-span-2">
-            <Search className="h-4 w-4 text-[#B59CA6] absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && loadData()}
-              placeholder="Search filename, EVD ID, SHA-256, or MD5 hash..."
-              className="glass-input w-full rounded-xl pl-9 pr-3 py-2 text-xs"
-            />
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+          <div className="relative md:col-span-2 flex gap-2">
+            <div className="relative flex-1">
+              <Search className="h-4 w-4 text-[#B59CA6] absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && loadData()}
+                placeholder="Search filename, EVD ID, SHA-256, or MD5 hash..."
+                className="glass-input w-full rounded-xl pl-9 pr-3 py-2 text-xs"
+              />
+            </div>
+            <button onClick={() => loadData()} className="btn-crimson px-3.5 py-2 rounded-xl text-xs font-semibold">
+              Search
+            </button>
           </div>
           <select value={caseFilter} onChange={(e) => setCaseFilter(e.target.value)} className="glass-input rounded-xl px-3 py-2 text-xs">
             <option value="">All Cases</option>
@@ -132,7 +181,7 @@ export const EvidenceManagerPage: React.FC = () => {
               </option>
             ))}
           </select>
-          <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} className="glass-input rounded-xl px-3 py-2 text-xs">
+          <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} className="glass-input rounded-xl px-3 py-2 text-xs md:col-span-2">
             <option value="">All Categories</option>
             {["Images", "Excel", "PDF", "PowerPoint", "Voice / Audio", "Text", "Video", "Archives", "Other / Unknown"].map(
               (cat) => (
@@ -183,7 +232,9 @@ export const EvidenceManagerPage: React.FC = () => {
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
-                      downloadWithAuth(`/evidence/${ev.id}/download`, ev.original_filename);
+                      downloadWithAuth(`/evidence/${ev.id}/download`, ev.original_filename).catch((err) =>
+                        setMsg(err instanceof Error ? err.message : "Download failed.")
+                      );
                     }}
                     className="btn-ash p-2 rounded-lg"
                     title="Download Working Copy"
@@ -224,6 +275,13 @@ export const EvidenceManagerPage: React.FC = () => {
                     src={previewImageUrl}
                     alt={selected.original_filename}
                     className="rounded-xl border border-[#59434D]/50 max-h-56 w-full object-contain bg-black"
+                  />
+                )}
+                {previewPdfUrl && (
+                  <iframe
+                    src={previewPdfUrl}
+                    title={selected.original_filename}
+                    className="rounded-xl border border-[#59434D]/50 w-full h-64 bg-white"
                   />
                 )}
                 {previewText && (

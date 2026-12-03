@@ -11,15 +11,21 @@ export const HashVerificationPage: React.FC = () => {
 
   const [evidence, setEvidence] = useState<EvidenceItem[]>([]);
   const [verifyOutput, setVerifyOutput] = useState<Record<string, unknown> | null>(null);
+  const [errMsg, setErrMsg] = useState("");
 
   // Manual verifier
   const [manualFile, setManualFile] = useState<File | null>(null);
   const [expectedSha, setExpectedSha] = useState("");
+  const [expectedMd5, setExpectedMd5] = useState("");
   const [manualResult, setManualResult] = useState<Record<string, unknown> | null>(null);
 
   const loadEvidence = async () => {
-    const res = await apiRequest<{ items: EvidenceItem[] }>("/evidence?limit=200");
-    setEvidence(res.items);
+    try {
+      const res = await apiRequest<{ items: EvidenceItem[] }>("/evidence?limit=200");
+      setEvidence(res.items);
+    } catch (err: unknown) {
+      setErrMsg(err instanceof Error ? err.message : "Failed to load evidence hashes.");
+    }
   };
 
   useEffect(() => {
@@ -27,23 +33,38 @@ export const HashVerificationPage: React.FC = () => {
   }, []);
 
   const handleVerifyItem = async (evId: number) => {
-    const res = await apiRequest<Record<string, unknown>>(`/evidence/${evId}/verify-hash`, {
-      method: "POST",
-    });
-    setVerifyOutput(res);
-    await loadEvidence();
+    setErrMsg("");
+    try {
+      const res = await apiRequest<Record<string, unknown>>(`/evidence/${evId}/verify-hash`, {
+        method: "POST",
+      });
+      setVerifyOutput(res);
+      await loadEvidence();
+    } catch (err: unknown) {
+      setErrMsg(err instanceof Error ? err.message : "Verification failed.");
+    }
   };
 
   const handleManualVerify = async (e: React.FormEvent) => {
     e.preventDefault();
-    const fd = new FormData();
-    if (manualFile) fd.append("file", manualFile);
-    if (expectedSha.trim()) fd.append("expected_sha256", expectedSha.trim());
-    const res = await apiRequest<Record<string, unknown>>("/evidence/verify-manual", {
-      method: "POST",
-      body: fd,
-    });
-    setManualResult(res);
+    setErrMsg("");
+    if (!manualFile && !expectedSha.trim() && !expectedMd5.trim()) {
+      setErrMsg("Provide a file to hash or enter an expected SHA-256 / MD5 digest.");
+      return;
+    }
+    try {
+      const fd = new FormData();
+      if (manualFile) fd.append("file", manualFile);
+      if (expectedSha.trim()) fd.append("expected_sha256", expectedSha.trim());
+      if (expectedMd5.trim()) fd.append("expected_md5", expectedMd5.trim());
+      const res = await apiRequest<Record<string, unknown>>("/evidence/verify-manual", {
+        method: "POST",
+        body: fd,
+      });
+      setManualResult(res);
+    } catch (err: unknown) {
+      setErrMsg(err instanceof Error ? err.message : "Manual verification failed.");
+    }
   };
 
   return (
@@ -58,19 +79,29 @@ export const HashVerificationPage: React.FC = () => {
           </p>
         </div>
         <button
-          onClick={() => downloadWithAuth("/evidence/export-inventory", "dfir_nexus_hash_report.csv")}
+          onClick={() =>
+            downloadWithAuth("/evidence/export-inventory", "dfir_nexus_hash_report.csv").catch((err) =>
+              setErrMsg(err instanceof Error ? err.message : "Export failed.")
+            )
+          }
           className="btn-ash px-4 py-2 rounded-xl text-xs font-semibold"
         >
           Export Hash Report CSV
         </button>
       </div>
 
+      {errMsg && (
+        <div className="rounded-xl bg-[#DC143C]/20 border border-[#DC143C] px-4 py-2.5 text-xs text-red-200">
+          {errMsg}
+        </div>
+      )}
+
       {/* Manual Hash Verifier */}
       <GlassCard hover={false}>
         <h2 className="font-heading text-sm font-bold mb-3 flex items-center gap-2">
           <FileCheck2 className="h-4 w-4 text-[#DC143C]" /> Manual Hash Calculator &amp; Registry Lookup
         </h2>
-        <form onSubmit={handleManualVerify} className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+        <form onSubmit={handleManualVerify} className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
           <div>
             <label className="block text-[11px] text-[#B59CA6] mb-1">Optional File to Hash</label>
             <input
@@ -85,6 +116,15 @@ export const HashVerificationPage: React.FC = () => {
               value={expectedSha}
               onChange={(e) => setExpectedSha(e.target.value)}
               placeholder="64-hex SHA-256 hash..."
+              className="glass-input w-full rounded-xl px-3 py-2 text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-[#B59CA6] mb-1">Expected MD5 (Legacy)</label>
+            <input
+              value={expectedMd5}
+              onChange={(e) => setExpectedMd5(e.target.value)}
+              placeholder="32-hex MD5 hash..."
               className="glass-input w-full rounded-xl px-3 py-2 text-xs font-mono"
             />
           </div>

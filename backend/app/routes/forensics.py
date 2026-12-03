@@ -1,6 +1,6 @@
 import csv
 import io
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -40,9 +40,21 @@ def get_case_timeline(
     if macb_flag:
         q = q.filter(TimelineEvent.macb_flag == macb_flag.upper())
     if date_from:
-        q = q.filter(TimelineEvent.event_timestamp_utc >= datetime.fromisoformat(date_from))
+        try:
+            dt_from = datetime.fromisoformat(date_from)
+            if dt_from.tzinfo is None:
+                dt_from = dt_from.replace(tzinfo=timezone.utc)
+            q = q.filter(TimelineEvent.event_timestamp_utc >= dt_from)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid date_from format; use ISO-8601 (YYYY-MM-DD).") from exc
     if date_to:
-        q = q.filter(TimelineEvent.event_timestamp_utc <= datetime.fromisoformat(date_to))
+        try:
+            dt_to = datetime.fromisoformat(date_to)
+            if dt_to.tzinfo is None:
+                dt_to = dt_to.replace(tzinfo=timezone.utc)
+            q = q.filter(TimelineEvent.event_timestamp_utc <= dt_to)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid date_to format; use ISO-8601 (YYYY-MM-DD).") from exc
 
     events = q.order_by(TimelineEvent.event_timestamp_utc.asc(), TimelineEvent.id.asc()).all()
     if evidence_type:

@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import os
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,6 +18,8 @@ from sqlalchemy.orm import Session
 from app.config.settings import settings
 from app.models.auth import User
 from app.models.reporting import DigitalSignature
+
+_signing_lock = threading.RLock()
 
 
 def _server_key_wrapping_key() -> bytes:
@@ -46,94 +49,97 @@ def _decrypt_private_key_pem(token_b64: str) -> bytes:
 
 def _ensure_platform_ca() -> Tuple[ed25519.Ed25519PrivateKey, x509.Certificate]:
     """Load or create the DFIR-NEXUS local X.509 Root CA used to issue investigator signing certs."""
-    settings.ensure_storage_dirs()
-    ca_key_path = settings.keys_dir / "dfir_nexus_ca.key.enc"
-    ca_cert_path = settings.keys_dir / "dfir_nexus_ca.crt"
+    with _signing_lock:
+        settings.ensure_storage_dirs()
+        ca_key_path = settings.keys_dir / "dfir_nexus_ca.key.enc"
+        ca_cert_path = settings.keys_dir / "dfir_nexus_ca.crt"
 
-    if ca_key_path.exists() and ca_cert_path.exists():
-        priv_pem = _decrypt_private_key_pem(ca_key_path.read_text(encoding="utf-8"))
-        ca_key = serialization.load_pem_private_key(priv_pem, password=None)
-        ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+        if ca_key_path.exists() and ca_cert_path.exists():
+            priv_pem = _decrypt_private_key_pem(ca_key_path.read_text(encoding="utf-8"))
+            ca_key = serialization.load_pem_private_key(priv_pem, password=None)
+            ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+            return ca_key, ca_cert
+
+        ca_key = ed25519.Ed25519PrivateKey.generate()
+        subject = issuer = x509.Name(
+            [
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "DFIR-NEXUS Forensic Authority"),
+                x509.NameAttribute(NameOID.COMMON_NAME, "DFIR-NEXUS Internal Signing CA"),
+            ]
+        )
+        now = datetime.now(timezone.utc)
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .sign(ca_key, algorithm=None)
+        )
+        priv_pem = ca_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        ca_key_path.write_text(_encrypt_private_key_pem(priv_pem), encoding="utf-8")
+        ca_cert_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
         return ca_key, ca_cert
-
-    ca_key = ed25519.Ed25519PrivateKey.generate()
-    subject = issuer = x509.Name(
-        [
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "DFIR-NEXUS Forensic Authority"),
-            x509.NameAttribute(NameOID.COMMON_NAME, "DFIR-NEXUS Internal Signing CA"),
-        ]
-    )
-    now = datetime.now(timezone.utc)
-    ca_cert = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(issuer)
-        .public_key(ca_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(minutes=5))
-        .not_valid_after(now + timedelta(days=3650))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-        .sign(ca_key, algorithm=None)
-    )
-    priv_pem = ca_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-    ca_key_path.write_text(_encrypt_private_key_pem(priv_pem), encoding="utf-8")
-    ca_cert_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
-    return ca_key, ca_cert
 
 
 def ensure_user_signing_identity(db: Session, user: User) -> Tuple[ed25519.Ed25519PrivateKey, str, str]:
     """Ensure the investigator/admin has an Ed25519 keypair and X.509 signing certificate."""
-    if user.signing_private_key_enc and user.signing_public_key_pem:
-        priv_pem = _decrypt_private_key_pem(user.signing_private_key_enc)
-        priv_key = serialization.load_pem_private_key(priv_pem, password=None)
+    with _signing_lock:
+        db.refresh(user)
+        if user.signing_private_key_enc and user.signing_public_key_pem:
+            priv_pem = _decrypt_private_key_pem(user.signing_private_key_enc)
+            priv_key = serialization.load_pem_private_key(priv_pem, password=None)
+            cert_path = settings.keys_dir / f"user_{user.id}_cert.pem"
+            if cert_path.exists():
+                cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+                return priv_key, user.signing_public_key_pem, hex(cert.serial_number)
+
+        priv_key = ed25519.Ed25519PrivateKey.generate()
+        pub_pem = priv_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii")
+        priv_pem = priv_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+
+        ca_key, ca_cert = _ensure_platform_ca()
+        now = datetime.now(timezone.utc)
+        subject = x509.Name(
+            [
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "DFIR-NEXUS Forensic Unit"),
+                x509.NameAttribute(NameOID.COMMON_NAME, f"{user.full_name} ({user.username})"),
+                x509.NameAttribute(NameOID.EMAIL_ADDRESS, user.email),
+            ]
+        )
+        user_cert = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(ca_cert.subject)
+            .public_key(priv_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(days=1095))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(ca_key, algorithm=None)
+        )
         cert_path = settings.keys_dir / f"user_{user.id}_cert.pem"
-        if cert_path.exists():
-            cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
-            return priv_key, user.signing_public_key_pem, hex(cert.serial_number)
+        cert_path.write_bytes(user_cert.public_bytes(serialization.Encoding.PEM))
 
-    priv_key = ed25519.Ed25519PrivateKey.generate()
-    pub_pem = priv_key.public_key().public_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PublicFormat.SubjectPublicKeyInfo,
-    ).decode("ascii")
-    priv_pem = priv_key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.PKCS8,
-        encryption_algorithm=serialization.NoEncryption(),
-    )
-
-    ca_key, ca_cert = _ensure_platform_ca()
-    now = datetime.now(timezone.utc)
-    subject = x509.Name(
-        [
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "DFIR-NEXUS Forensic Unit"),
-            x509.NameAttribute(NameOID.COMMON_NAME, f"{user.full_name} ({user.username})"),
-            x509.NameAttribute(NameOID.EMAIL_ADDRESS, user.email),
-        ]
-    )
-    user_cert = (
-        x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(ca_cert.subject)
-        .public_key(priv_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(minutes=5))
-        .not_valid_after(now + timedelta(days=1095))
-        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-        .sign(ca_key, algorithm=None)
-    )
-    cert_path = settings.keys_dir / f"user_{user.id}_cert.pem"
-    cert_path.write_bytes(user_cert.public_bytes(serialization.Encoding.PEM))
-
-    user.signing_public_key_pem = pub_pem
-    user.signing_private_key_enc = _encrypt_private_key_pem(priv_pem)
-    db.add(user)
-    db.flush()
-    return priv_key, pub_pem, hex(user_cert.serial_number)
+        user.signing_public_key_pem = pub_pem
+        user.signing_private_key_enc = _encrypt_private_key_pem(priv_pem)
+        db.add(user)
+        db.flush()
+        return priv_key, pub_pem, hex(user_cert.serial_number)
 
 
 def sign_artifact_digest(

@@ -33,28 +33,36 @@ export const LearningPage: React.FC = () => {
   const [activeMod, setActiveMod] = useState<LearningModule | null>(null);
   const [practiceFile, setPracticeFile] = useState<File | null>(null);
   const [sandboxOut, setSandboxOut] = useState<Record<string, unknown> | null>(null);
+  const [errMsg, setErrMsg] = useState("");
 
   useEffect(() => {
     Promise.all([
       apiRequest<{ items: LearningModule[] }>("/learning/modules"),
       apiRequest<{ items: SampleItem[] }>("/learning/samples"),
-    ]).then(([mRes, sRes]) => {
-      setModules(mRes.items);
-      setSamples(sRes.items);
-      if (mRes.items.length > 0) setActiveMod(mRes.items[0]);
-    });
+    ])
+      .then(([mRes, sRes]) => {
+        setModules(mRes.items);
+        setSamples(sRes.items);
+        if (mRes.items.length > 0) setActiveMod(mRes.items[0]);
+      })
+      .catch((err) => setErrMsg(err instanceof Error ? err.message : "Failed to load learning modules."));
   }, []);
 
   const handlePracticeAnalyze = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!practiceFile) return;
-    const fd = new FormData();
-    fd.append("file", practiceFile);
-    const res = await apiRequest<Record<string, unknown>>("/learning/practice/analyze", {
-      method: "POST",
-      body: fd,
-    });
-    setSandboxOut(res);
+    setErrMsg("");
+    try {
+      const fd = new FormData();
+      fd.append("file", practiceFile);
+      const res = await apiRequest<Record<string, unknown>>("/learning/practice/analyze", {
+        method: "POST",
+        body: fd,
+      });
+      setSandboxOut(res);
+    } catch (err: unknown) {
+      setErrMsg(err instanceof Error ? err.message : "Sandbox analysis failed.");
+    }
   };
 
   return (
@@ -67,6 +75,12 @@ export const LearningPage: React.FC = () => {
           8 Case Studies, Victim-to-Investigator SOPs, Zplus Cyber Technology lab practice workflows, and isolated training samples
         </p>
       </div>
+
+      {errMsg && (
+        <div className="rounded-xl bg-[#DC143C]/20 border border-[#DC143C] px-4 py-2.5 text-xs text-red-200">
+          {errMsg}
+        </div>
+      )}
 
       {/* Case Studies & Guides */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

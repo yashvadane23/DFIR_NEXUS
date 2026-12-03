@@ -24,31 +24,39 @@ export const ForensicToolsPage: React.FC = () => {
   const [selectedEvidenceId, setSelectedEvidenceId] = useState<string>("");
   const [categoryFilter, setCategoryFilter] = useState("All");
   const [execResult, setExecResult] = useState<{ tool_id: string; executed: boolean; status: string; output: string } | null>(null);
+  const [errMsg, setErrMsg] = useState("");
 
   useEffect(() => {
     Promise.all([
       apiRequest<{ items: ForensicTool[] }>("/tools"),
       apiRequest<{ items: EvidenceItem[] }>("/evidence?limit=100"),
-    ]).then(([tRes, eRes]) => {
-      setTools(tRes.items);
-      setEvidence(eRes.items);
-    });
+    ])
+      .then(([tRes, eRes]) => {
+        setTools(tRes.items);
+        setEvidence(eRes.items);
+      })
+      .catch((err) => setErrMsg(err instanceof Error ? err.message : "Failed to load forensic tools."));
   }, []);
 
   const categories = ["All", ...Array.from(new Set(tools.map((t) => t.category)))];
   const filtered = categoryFilter === "All" ? tools : tools.filter((t) => t.category === categoryFilter);
 
   const runTool = async (toolId: string) => {
-    const res = await apiRequest<{ tool_id: string; executed: boolean; status: string; output: string }>(
-      `/tools/${toolId}/execute`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          evidence_id: selectedEvidenceId ? Number(selectedEvidenceId) : null,
-        }),
-      }
-    );
-    setExecResult(res);
+    setErrMsg("");
+    try {
+      const res = await apiRequest<{ tool_id: string; executed: boolean; status: string; output: string }>(
+        `/tools/${toolId}/execute`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            evidence_id: selectedEvidenceId ? Number(selectedEvidenceId) : null,
+          }),
+        }
+      );
+      setExecResult(res);
+    } catch (err: unknown) {
+      setErrMsg(err instanceof Error ? err.message : "Tool execution failed.");
+    }
   };
 
   return (
@@ -78,6 +86,12 @@ export const ForensicToolsPage: React.FC = () => {
           ))}
         </select>
       </GlassCard>
+
+      {errMsg && (
+        <div className="rounded-xl bg-[#DC143C]/20 border border-[#DC143C] px-4 py-2.5 text-xs text-red-200">
+          {errMsg}
+        </div>
+      )}
 
       {execResult && (
         <GlassCard hover={false} className="border-[#DC143C]/65">

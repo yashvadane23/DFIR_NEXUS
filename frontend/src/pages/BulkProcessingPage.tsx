@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Layers, Pause, Play, RefreshCw, UploadCloud } from "lucide-react";
 import { GlassCard } from "../components/GlassCard";
 import { apiRequest } from "../services/api";
@@ -42,6 +42,7 @@ export const BulkProcessingPage: React.FC = () => {
   const [batchCount, setBatchCount] = useState(25);
   const [statusMsg, setStatusMsg] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const bulkInputRef = useRef<HTMLInputElement | null>(null);
 
   const loadStatus = async () => {
     try {
@@ -76,6 +77,7 @@ export const BulkProcessingPage: React.FC = () => {
       });
       setStatusMsg(`Batch ${res.batch_id} queued (${res.total_queued} cases) via ${res.dispatch_mode}.`);
       setFiles(null);
+      if (bulkInputRef.current) bulkInputRef.current.value = "";
       await loadStatus();
     } catch (err: unknown) {
       setStatusMsg(err instanceof Error ? err.message : "Bulk upload failed.");
@@ -198,6 +200,7 @@ export const BulkProcessingPage: React.FC = () => {
             </h2>
             <form onSubmit={handleBulkUpload} className="space-y-3">
               <input
+                ref={bulkInputRef}
                 type="file"
                 multiple
                 required

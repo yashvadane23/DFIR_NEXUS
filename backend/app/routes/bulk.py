@@ -56,13 +56,24 @@ def _get_concurrency(db: Session, requested: Optional[int] = None) -> int:
     return settings.BULK_CONCURRENCY
 
 
-def _dispatch_jobs(jobs: List[dict], user_id: int, concurrency: int, create_zip: bool) -> str:
+def _dispatch_jobs(
+    db: Session,
+    jobs: List[dict],
+    user_id: int,
+    concurrency: int,
+    create_zip: bool,
+) -> str:
     """Dispatch via Celery+Redis if configured & reachable, else run in background ThreadPoolExecutor."""
     if not settings.CELERY_TASK_ALWAYS_EAGER:
         try:
+            task_ids: dict[int, str] = {}
             for job in jobs:
                 res = process_bulk_case_task.delay(job["queue_id"], job["staged_files"], user_id, create_zip)
-                job["celery_task_id"] = res.id
+                task_ids[job["queue_id"]] = res.id
+            if task_ids:
+                for row in db.query(ProcessingQueue).filter(ProcessingQueue.id.in_(list(task_ids.keys()))).all():
+                    row.celery_task_id = task_ids.get(row.id)
+                db.commit()
             return "celery_redis"
         except Exception:
             pass
@@ -108,7 +119,14 @@ async def bulk_upload_cases(
                     break
                 f.write(chunk)
         extract_dir = batch_stage_dir / "extracted"
-        extracted = safe_extract_zip(zip_path, extract_dir)
+        try:
+            extracted = safe_extract_zip(zip_path, extract_dir)
+        except (ValueError, zipfile.BadZipFile) as exc:
+            shutil.rmtree(batch_stage_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=f"Invalid or unsafe ZIP archive: {exc}") from exc
+        if not extracted:
+            shutil.rmtree(batch_stage_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail="Uploaded ZIP archive contains no extractable files.")
         for ep in extracted:
             rel = ep.relative_to(extract_dir)
             case_group = rel.parts[0] if len(rel.parts) > 1 else ep.stem
@@ -181,7 +199,7 @@ async def bulk_upload_cases(
     db.commit()
 
     workers = _get_concurrency(db, concurrency)
-    dispatch_mode = _dispatch_jobs(jobs, current_user.id, workers, create_zip)
+    dispatch_mode = _dispatch_jobs(db, jobs, current_user.id, workers, create_zip)
 
     return {
         "batch_id": batch_id,
@@ -241,7 +259,7 @@ def bulk_submit_manifest(
 
     db.commit()
     workers = _get_concurrency(db, payload.concurrency)
-    dispatch_mode = _dispatch_jobs(jobs, current_user.id, workers, payload.create_zip)
+    dispatch_mode = _dispatch_jobs(db, jobs, current_user.id, workers, payload.create_zip)
     return {"batch_id": batch_id, "total_queued": len(jobs), "concurrency": workers, "dispatch_mode": dispatch_mode}
 
 
@@ -276,8 +294,11 @@ def bulk_status(
     speed_cases_per_min = 0.0
     eta_seconds = None
     if completed_rows:
-        earliest = min(r.created_at for r in completed_rows)
-        latest = max(r.completed_at for r in completed_rows)
+        def _utc(dt: datetime) -> datetime:
+            return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+        earliest = min(_utc(r.created_at) for r in completed_rows)
+        latest = max(_utc(r.completed_at) for r in completed_rows)
         elapsed = max((latest - earliest).total_seconds(), 0.5)
         rate_per_sec = len(completed_rows) / elapsed
         speed_cases_per_min = round(rate_per_sec * 60.0, 2)
@@ -357,10 +378,13 @@ def resume_bulk_queue(
         manifest = settings.quarantine_dir / row.batch_id / f"queue_{row.id}.json"
         if manifest.exists():
             row.status = "Pending"
+            case = db.query(Case).filter(Case.id == row.case_id).first()
+            if case and case.status == "Paused":
+                case.status = "Pending"
             jobs.append({"queue_id": row.id, "staged_files": json.loads(manifest.read_text(encoding="utf-8"))})
     db.commit()
     if jobs:
-        _dispatch_jobs(jobs, current_user.id, _get_concurrency(db), False)
+        _dispatch_jobs(db, jobs, current_user.id, _get_concurrency(db), False)
     return {"resumed_count": len(jobs)}
 
 
@@ -392,5 +416,5 @@ def retry_failed_bulk_cases(
             jobs.append({"queue_id": row.id, "staged_files": staged})
     db.commit()
     if jobs:
-        _dispatch_jobs(jobs, current_user.id, _get_concurrency(db), False)
+        _dispatch_jobs(db, jobs, current_user.id, _get_concurrency(db), False)
     return {"retried_count": len(jobs)}
