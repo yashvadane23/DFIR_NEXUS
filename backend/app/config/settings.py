@@ -2,7 +2,9 @@ import os
 import secrets
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import Any, List
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -51,6 +53,17 @@ class Settings(BaseSettings):
     CLAMAV_PORT: int = 3310
 
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174,http://localhost:3000"
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def use_psycopg3_for_postgres_urls(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        if value.startswith("postgres://"):
+            return "postgresql+psycopg://" + value[len("postgres://"):]
+        if value.startswith("postgresql://"):
+            return "postgresql+psycopg://" + value[len("postgresql://"):]
+        return value
 
     @property
     def cors_origin_list(self) -> List[str]:

@@ -22,11 +22,19 @@ from app.models.forensic import ProcessingQueue
 from app.models.learning import SystemSetting
 from app.security.auth import get_current_user, require_roles
 from app.security.path_guard import ensure_within_directory, sanitize_filename
+from app.services.s3_storage import store_local_file
 from app.workers.tasks import execute_queued_case, process_bulk_case_task
 
 router = APIRouter(prefix="/bulk", tags=["Bulk Case Processing"])
 
 _executor_lock = threading.Lock()
+
+
+def _store_staged_file(path: Path, object_key: str) -> str:
+    stored_path = store_local_file(path, object_key)
+    if stored_path != str(path):
+        path.unlink(missing_ok=True)
+    return stored_path
 
 
 class BulkManifestItem(BaseModel):
@@ -127,10 +135,15 @@ async def bulk_upload_cases(
         if not extracted:
             shutil.rmtree(batch_stage_dir, ignore_errors=True)
             raise HTTPException(status_code=400, detail="Uploaded ZIP archive contains no extractable files.")
+        zip_path.unlink(missing_ok=True)
         for ep in extracted:
             rel = ep.relative_to(extract_dir)
             case_group = rel.parts[0] if len(rel.parts) > 1 else ep.stem
-            grouped_cases.setdefault(case_group, []).append({"staged_path": str(ep), "original_filename": ep.name})
+            stored_path = _store_staged_file(
+                ep,
+                f"staging/{batch_id}/{rel.as_posix()}",
+            )
+            grouped_cases.setdefault(case_group, []).append({"staged_path": stored_path, "original_filename": ep.name})
     else:
         for idx, uf in enumerate(files):
             safe_name = sanitize_filename(uf.filename or f"case_file_{idx}.bin")
@@ -143,8 +156,9 @@ async def bulk_upload_cases(
                     if not chunk:
                         break
                     f.write(chunk)
+            stored_path = _store_staged_file(dest, f"staging/{batch_id}/c_{idx}/{safe_name}")
             grouped_cases[f"{Path(safe_name).stem}_{idx+1}"] = [
-                {"staged_path": str(dest), "original_filename": uf.filename or safe_name}
+                {"staged_path": stored_path, "original_filename": uf.filename or safe_name}
             ]
 
     jobs = []
@@ -244,7 +258,12 @@ def bulk_submit_manifest(
         if not item.simulate_missing_file:
             staged_file.write_text(item.content_text or f"DFIR-NEXUS Bulk Artifact #{idx+1} for {case_code}", encoding="utf-8")
 
-        staged_list = [{"staged_path": str(staged_file), "original_filename": item.filename}]
+        staged_path = (
+            _store_staged_file(staged_file, f"staging/{batch_id}/manifest/{idx}_{safe_name}")
+            if not item.simulate_missing_file
+            else str(staged_file)
+        )
+        staged_list = [{"staged_path": staged_path, "original_filename": item.filename}]
         q_item = ProcessingQueue(
             batch_id=batch_id,
             case_id=case.id,

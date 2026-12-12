@@ -16,6 +16,7 @@ from app.schemas.common import SettingsUpdateRequest, ToolExecuteRequest
 from app.security.auth import get_current_user, require_roles
 from app.security.path_guard import sanitize_filename
 from app.services.forensic_tools import execute_installed_tool, get_forensic_tools_status
+from app.services.s3_storage import materialize_storage_path
 
 router = APIRouter(tags=["Tools, Learning & Settings"])
 
@@ -37,10 +38,16 @@ def run_forensic_tool(
         ev = db.query(Evidence).filter(Evidence.id == payload.evidence_id).first()
         if not ev:
             raise HTTPException(status_code=404, detail="Target evidence not found.")
-        ev_path = Path(ev.working_path or ev.original_path)
+        ev_path = ev.working_path or ev.original_path
 
     try:
-        res = execute_installed_tool(tool_id, ev_path)
+        if ev_path:
+            with materialize_storage_path(ev_path) as local_path:
+                res = execute_installed_tool(tool_id, local_path)
+        else:
+            res = execute_installed_tool(tool_id, None)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Stored evidence file not found.") from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 

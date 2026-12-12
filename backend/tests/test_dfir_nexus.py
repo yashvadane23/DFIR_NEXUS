@@ -1,8 +1,37 @@
 import io
 import time
+import zipfile
 from pathlib import Path
 from PIL import Image
 from reportlab.pdfgen import canvas
+from botocore.exceptions import ClientError
+
+from app.config.settings import settings
+from app.database.session import SessionLocal
+from app.models.case import Evidence
+from app.services import s3_storage
+
+
+class MemoryS3Client:
+    def __init__(self):
+        self.objects = {}
+
+    def upload_file(self, local_path, bucket, key):
+        self.objects[(bucket, key)] = Path(local_path).read_bytes()
+
+    def head_object(self, *, Bucket, Key):
+        if (Bucket, Key) not in self.objects:
+            raise ClientError(
+                {"Error": {"Code": "404"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+                "HeadObject",
+            )
+        return {"ContentLength": len(self.objects[(Bucket, Key)])}
+
+    def download_file(self, bucket, key, local_path):
+        Path(local_path).write_bytes(self.objects[(bucket, key)])
+
+    def delete_object(self, *, Bucket, Key):
+        self.objects.pop((Bucket, Key), None)
 
 
 def _make_png_bytes() -> bytes:
@@ -407,6 +436,124 @@ def test_06_security_regressions_and_concurrent_audit_integrity(client):
             break
         time.sleep(0.2)
     assert st["metrics"]["completed"] == 8
+
+
+def test_07_r2_evidence_and_generated_artifact_lifecycle(client, monkeypatch):
+    memory_s3 = MemoryS3Client()
+    monkeypatch.setattr(settings, "S3_ENABLED", True)
+    monkeypatch.setattr(settings, "S3_BUCKET_NAME", "dfir-test")
+    monkeypatch.setattr(s3_storage, "_s3_client", lambda: memory_s3)
+
+    hdr = _login_admin(client)
+    case = client.post(
+        "/api/v1/cases",
+        headers=hdr,
+        json={
+            "title": "R2 Storage Workflow",
+            "enable_encryption": True,
+            "encryption_password": "R2StoragePassword!99",
+        },
+    )
+    assert case.status_code == 201
+    case_id = case.json()["id"]
+    evidence_bytes = b"R2-backed forensic evidence"
+
+    uploaded = client.post(
+        f"/api/v1/evidence/upload/{case_id}",
+        headers=hdr,
+        data={"encryption_password": "R2StoragePassword!99", "create_zip": "true"},
+        files=[("files", ("r2-evidence.txt", evidence_bytes, "text/plain"))],
+    )
+    assert uploaded.status_code == 200
+    evidence_id = uploaded.json()["items"][0]["id"]
+
+    db = SessionLocal()
+    try:
+        evidence = db.query(Evidence).filter(Evidence.id == evidence_id).first()
+        assert evidence.original_path.startswith("s3://dfir-test/")
+        assert evidence.working_path.startswith("s3://dfir-test/")
+        assert evidence.encrypted_path.startswith("s3://dfir-test/")
+    finally:
+        db.close()
+
+    verified = client.post(f"/api/v1/evidence/{evidence_id}/verify-hash", headers=hdr)
+    assert verified.status_code == 200
+    assert verified.json()["verified"] is True
+    downloaded = client.get(f"/api/v1/evidence/{evidence_id}/download", headers=hdr)
+    assert downloaded.status_code == 200
+    assert downloaded.content == evidence_bytes
+
+    decrypted = client.post(
+        f"/api/v1/evidence/{evidence_id}/decrypt",
+        headers=hdr,
+        json={"password": "R2StoragePassword!99"},
+    )
+    assert decrypted.status_code == 200
+    assert decrypted.content == evidence_bytes
+
+    archive = client.post(f"/api/v1/cases/{case_id}/compress", headers=hdr)
+    assert archive.status_code == 200
+    archive_download = client.get(
+        f"/api/v1/cases/{case_id}/archives/{archive.json()['archive_filename']}",
+        headers=hdr,
+    )
+    assert archive_download.status_code == 200
+    assert archive_download.content.startswith(b"PK")
+
+    report = client.post(
+        "/api/v1/reports/generate",
+        headers=hdr,
+        json={"case_id": case_id, "report_format": "pdf"},
+    )
+    assert report.status_code == 200
+    report_uid = report.json()["report_uid"]
+    assert client.get(f"/api/v1/reports/{report_uid}/verify", headers=hdr).json()["integrity_valid"] is True
+    assert client.get(f"/api/v1/reports/{report_uid}/download", headers=hdr).content.startswith(b"%PDF-")
+
+    completed = client.post(f"/api/v1/cases/{case_id}/complete", headers=hdr)
+    assert completed.status_code == 200
+    certificate_uid = completed.json()["certificate_uid"]
+    certificate = client.get(
+        f"/api/v1/certificates/{certificate_uid}/download",
+        headers=hdr,
+    )
+    assert certificate.status_code == 200
+    assert certificate.content.startswith(b"%PDF-")
+
+    bulk = client.post(
+        "/api/v1/bulk/submit-manifest",
+        headers=hdr,
+        json={
+            "cases": [{"title": "R2 Bulk Workflow", "filename": "bulk.txt", "content_text": "staged in R2"}],
+            "concurrency": 1,
+        },
+    )
+    assert bulk.status_code == 200
+    batch_id = bulk.json()["batch_id"]
+    for _ in range(30):
+        status = client.get(f"/api/v1/bulk/status?batch_id={batch_id}", headers=hdr).json()
+        if status["metrics"]["completed"] == 1:
+            break
+        time.sleep(0.2)
+    assert status["metrics"]["completed"] == 1
+
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w") as archive_file:
+        archive_file.writestr("case-folder/evidence.txt", "zip staged in R2")
+    bulk_zip = client.post(
+        "/api/v1/bulk/upload",
+        headers=hdr,
+        data={"mode": "zip_folders"},
+        files=[("files", ("r2-bulk.zip", zip_buffer.getvalue(), "application/zip"))],
+    )
+    assert bulk_zip.status_code == 200
+    zip_batch_id = bulk_zip.json()["batch_id"]
+    for _ in range(30):
+        zip_status = client.get(f"/api/v1/bulk/status?batch_id={zip_batch_id}", headers=hdr).json()
+        if zip_status["metrics"]["completed"] == 1:
+            break
+        time.sleep(0.2)
+    assert zip_status["metrics"]["completed"] == 1
 
     aud = client.get("/api/v1/custody/audit-logs", headers=hdr)
     assert aud.status_code == 200

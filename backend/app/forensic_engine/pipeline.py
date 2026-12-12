@@ -20,6 +20,7 @@ from app.models.auth import User
 from app.models.case import Case, Evidence, EvidenceHash, EvidenceMetadata
 from app.models.forensic import ProcessingLog, StorageRecord
 from app.security.path_guard import ensure_within_directory, sanitize_filename
+from app.services.s3_storage import materialize_storage_path, remove_local_file, store_local_file
 
 
 def _scan_with_clamav_if_configured(file_path: Path) -> str:
@@ -77,7 +78,7 @@ def get_case_storage_dirs(case_code: str) -> dict[str, Path]:
     return dirs
 
 
-def process_single_evidence_file(
+def _process_single_evidence_file_local(
     db: Session,
     *,
     case: Case,
@@ -117,6 +118,10 @@ def process_single_evidence_file(
     evidence_uid = f"EVD-{uuid.uuid4().hex[:12].upper()}"
     safe_name = sanitize_filename(original_filename)
     case_dirs = get_case_storage_dirs(case.case_code)
+    encrypted_path: Optional[Path] = None
+    archive_path: Optional[Path] = None
+    encrypted_record: Optional[StorageRecord] = None
+    archive_record: Optional[StorageRecord] = None
 
     # Step 4a: Pre-ingestion hash on staged file
     pre_hashes = compute_file_hashes(staged_file_path)
@@ -225,10 +230,9 @@ def process_single_evidence_file(
     # Step 7: AES-256-GCM encrypted copy if DEK is supplied
     if dek is not None:
         enc_dir = ensure_within_directory(case_dirs["encrypted"], case_dirs["encrypted"] / cat_folder)
-        enc_path = ensure_within_directory(enc_dir, enc_dir / f"{evidence_uid}_{safe_name}.dfnx")
-        enc_size = encrypt_file_aes_gcm(orig_path, enc_path, dek)
-        enc_hashes = compute_file_hashes(enc_path)
-        ev.encrypted_path = str(enc_path)
+        encrypted_path = ensure_within_directory(enc_dir, enc_dir / f"{evidence_uid}_{safe_name}.dfnx")
+        enc_size = encrypt_file_aes_gcm(orig_path, encrypted_path, dek)
+        enc_hashes = compute_file_hashes(encrypted_path)
         ev.is_encrypted = True
         db.add(
             EvidenceHash(
@@ -241,31 +245,38 @@ def process_single_evidence_file(
                 verified_at=datetime.now(timezone.utc),
             )
         )
-        db.add(
-            StorageRecord(
-                case_id=case.id,
-                record_type="encrypted",
-                file_path=str(enc_path),
-                original_size_bytes=file_size,
-                stored_size_bytes=enc_size,
-            )
+        encrypted_record = StorageRecord(
+            case_id=case.id,
+            record_type="encrypted",
+            file_path=str(encrypted_path),
+            original_size_bytes=file_size,
+            stored_size_bytes=enc_size,
         )
-        _log_step(db, case.id, "AES_256_ENCRYPTION", f"Encrypted copy created at {enc_path.name}", evidence_id=ev.id)
+        db.add(encrypted_record)
+        _log_step(
+            db,
+            case.id,
+            "AES_256_ENCRYPTION",
+            f"Encrypted copy created at {encrypted_path.name}",
+            evidence_id=ev.id,
+        )
 
     # Step 8: Optional ZIP archive
     if create_zip:
-        arch_path = ensure_within_directory(settings.archives_dir, settings.archives_dir / f"{case.case_code}_{evidence_uid}.zip")
-        comp = create_case_zip_archive([(work_path, f"{cat_folder}/{safe_name}")], arch_path)
-        db.add(
-            StorageRecord(
-                case_id=case.id,
-                record_type="archive",
-                file_path=str(comp.archive_path),
-                original_size_bytes=comp.original_size_bytes,
-                stored_size_bytes=comp.compressed_size_bytes,
-                compression_ratio=comp.compression_ratio,
-            )
+        archive_path = ensure_within_directory(
+            settings.archives_dir,
+            settings.archives_dir / f"{case.case_code}_{evidence_uid}.zip",
         )
+        comp = create_case_zip_archive([(work_path, f"{cat_folder}/{safe_name}")], archive_path)
+        archive_record = StorageRecord(
+            case_id=case.id,
+            record_type="archive",
+            file_path=str(comp.archive_path),
+            original_size_bytes=comp.original_size_bytes,
+            stored_size_bytes=comp.compressed_size_bytes,
+            compression_ratio=comp.compression_ratio,
+        )
+        db.add(archive_record)
         _log_step(
             db,
             case.id,
@@ -275,24 +286,22 @@ def process_single_evidence_file(
         )
 
     # Record original & working StorageRecords and update case storage_used_bytes
-    db.add(
-        StorageRecord(
-            case_id=case.id,
-            record_type="original",
-            file_path=str(orig_path),
-            original_size_bytes=file_size,
-            stored_size_bytes=file_size,
-        )
+    original_record = StorageRecord(
+        case_id=case.id,
+        record_type="original",
+        file_path=str(orig_path),
+        original_size_bytes=file_size,
+        stored_size_bytes=file_size,
     )
-    db.add(
-        StorageRecord(
-            case_id=case.id,
-            record_type="working",
-            file_path=str(work_path),
-            original_size_bytes=file_size,
-            stored_size_bytes=file_size,
-        )
+    working_record = StorageRecord(
+        case_id=case.id,
+        record_type="working",
+        file_path=str(work_path),
+        original_size_bytes=file_size,
+        stored_size_bytes=file_size,
     )
+    db.add(original_record)
+    db.add(working_record)
     case.storage_used_bytes += file_size
 
     # Step 9: Timeline, Chain of Custody, Audit Log
@@ -322,5 +331,48 @@ def process_single_evidence_file(
     ev.processing_status = "Completed"
     ev.processed_at = datetime.now(timezone.utc)
     _log_step(db, case.id, "PIPELINE_COMPLETE", f"Completed processing {evidence_uid}", evidence_id=ev.id)
+
+    local_artifacts = [orig_path, work_path]
+    if encrypted_path:
+        local_artifacts.append(encrypted_path)
+    if archive_path:
+        local_artifacts.append(archive_path)
+    stored_paths = {str(path): store_local_file(path) for path in local_artifacts}
+    ev.original_path = stored_paths[str(orig_path)]
+    ev.working_path = stored_paths[str(work_path)]
+    if encrypted_path and encrypted_record:
+        ev.encrypted_path = stored_paths[str(encrypted_path)]
+        encrypted_record.file_path = ev.encrypted_path
+    if archive_path and archive_record:
+        archive_record.file_path = stored_paths[str(archive_path)]
+    original_record.file_path = ev.original_path
+    working_record.file_path = ev.working_path
     db.flush()
+
+    for path in local_artifacts:
+        if stored_paths[str(path)] != str(path):
+            remove_local_file(path)
+
     return ev
+
+
+def process_single_evidence_file(
+    db: Session,
+    *,
+    case: Case,
+    uploader: User,
+    staged_file_path: Path | str,
+    original_filename: str,
+    dek: Optional[bytes] = None,
+    create_zip: bool = False,
+) -> Evidence:
+    with materialize_storage_path(staged_file_path) as local_staged_path:
+        return _process_single_evidence_file_local(
+            db,
+            case=case,
+            uploader=uploader,
+            staged_file_path=local_staged_path,
+            original_filename=original_filename,
+            dek=dek,
+            create_zip=create_zip,
+        )

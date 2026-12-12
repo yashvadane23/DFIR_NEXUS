@@ -1,0 +1,119 @@
+services:
+  - type: web
+    name: dfir-nexus-api
+    runtime: docker
+    region: singapore
+    plan: 1c-2g
+    dockerContext: ./backend
+    dockerfilePath: ./backend/Dockerfile
+    preDeployCommand: alembic upgrade head
+    dockerCommand: sh -c 'uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}"'
+    healthCheckPath: /health
+    disk:
+      name: api-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: dfir-nexus-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: dfir-nexus-redis
+          type: keyvalue
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          name: dfir-nexus-redis
+          type: keyvalue
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          name: dfir-nexus-redis
+          type: keyvalue
+          property: connectionString
+      - key: CELERY_TASK_ALWAYS_EAGER
+        value: "false"
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: S3_ENABLED
+        value: "true"
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_ACCESS_KEY
+        sync: false
+      - key: S3_SECRET_KEY
+        sync: false
+      - key: S3_BUCKET_NAME
+        sync: false
+      - key: S3_REGION
+        value: auto
+      - key: CORS_ORIGINS
+        sync: false
+      - key: STORAGE_ROOT
+        value: /var/data
+
+  - type: worker
+    name: dfir-nexus-worker
+    runtime: docker
+    region: singapore
+    plan: 1c-2g
+    dockerContext: ./backend
+    dockerfilePath: ./backend/Dockerfile
+    dockerCommand: celery -A app.workers.celery_app:celery_app worker --loglevel=info --concurrency=2
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: dfir-nexus-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: dfir-nexus-redis
+          type: keyvalue
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          name: dfir-nexus-redis
+          type: keyvalue
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          name: dfir-nexus-redis
+          type: keyvalue
+          property: connectionString
+      - key: CELERY_TASK_ALWAYS_EAGER
+        value: "false"
+      - key: S3_ENABLED
+        value: "true"
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_ACCESS_KEY
+        sync: false
+      - key: S3_SECRET_KEY
+        sync: false
+      - key: S3_BUCKET_NAME
+        sync: false
+      - key: S3_REGION
+        value: auto
+      - key: STORAGE_ROOT
+        value: /tmp/dfir-nexus-storage
+
+  - type: keyvalue
+    name: dfir-nexus-redis
+    region: singapore
+    plan: 256mb
+    ipAllowList: []
+    persistenceMode: journal-snapshot
+
+databases:
+  - name: dfir-nexus-db
+    region: singapore
+    plan: 0.5c-1g
+    databaseName: dfir_nexus
+    user: dfir_user
+    ipAllowList: []

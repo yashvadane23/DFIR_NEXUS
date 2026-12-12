@@ -2,12 +2,14 @@ import csv
 import io
 import shutil
 import tempfile
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from cryptography.exceptions import InvalidTag
 from sqlalchemy.orm import Session, joinedload
 
 from app.audit.service import append_audit_log, append_chain_of_custody
@@ -20,6 +22,11 @@ from app.models.case import Case, Evidence, EvidenceHash, EvidenceMetadata
 from app.schemas.common import DecryptEvidenceRequest
 from app.security.auth import get_current_user, require_roles
 from app.security.path_guard import sanitize_filename
+from app.services.s3_storage import (
+    materialize_storage_path,
+    storage_file_exists,
+    storage_file_response,
+)
 
 router = APIRouter(prefix="/evidence", tags=["Evidence Manager & Hashing"])
 
@@ -245,20 +252,34 @@ def preview_evidence(
     ev = db.query(Evidence).filter(Evidence.id == evidence_id).first()
     if not ev:
         raise HTTPException(status_code=404, detail="Evidence not found.")
-    work_path = Path(ev.working_path or ev.original_path)
-    if not work_path.exists():
+    work_storage_path = ev.working_path or ev.original_path
+    if not storage_file_exists(work_storage_path):
         raise HTTPException(status_code=404, detail="Working copy unavailable.")
 
     if ev.mime_type == "image/svg+xml" or ev.extension == ".svg":
         # Never render untrusted SVG inline as active markup (prevents stored XSS)
-        raw = work_path.read_bytes()[:65536]
+        with materialize_storage_path(work_storage_path) as work_path:
+            raw = work_path.read_bytes()[:65536]
         return {"preview_type": "text", "content": raw.decode("utf-8", errors="replace")}
     if ev.category == "Images" or ev.mime_type.startswith("image/"):
-        return FileResponse(work_path, media_type=ev.mime_type, headers={"X-Content-Type-Options": "nosniff"})
+        return storage_file_response(
+            work_storage_path,
+            filename=ev.original_filename,
+            media_type=ev.mime_type,
+            headers={"X-Content-Type-Options": "nosniff"},
+            disposition="inline",
+        )
     if ev.mime_type == "application/pdf":
-        return FileResponse(work_path, media_type="application/pdf", headers={"X-Content-Type-Options": "nosniff"})
+        return storage_file_response(
+            work_storage_path,
+            filename=ev.original_filename,
+            media_type="application/pdf",
+            headers={"X-Content-Type-Options": "nosniff"},
+            disposition="inline",
+        )
     if ev.category == "Text" or ev.mime_type.startswith("text/"):
-        raw = work_path.read_bytes()[:65536]
+        with materialize_storage_path(work_storage_path) as work_path:
+            raw = work_path.read_bytes()[:65536]
         return {"preview_type": "text", "content": raw.decode("utf-8", errors="replace")}
     return {"preview_type": "unsupported", "message": f"Direct browser preview disabled for category '{ev.category}' ({ev.mime_type}). Download working copy in isolated analysis environment."}
 
@@ -272,8 +293,8 @@ def download_evidence(
     ev = db.query(Evidence).filter(Evidence.id == evidence_id).first()
     if not ev:
         raise HTTPException(status_code=404, detail="Evidence not found.")
-    work_path = Path(ev.working_path or ev.original_path)
-    if not work_path.exists():
+    work_path = ev.working_path or ev.original_path
+    if not storage_file_exists(work_path):
         raise HTTPException(status_code=404, detail="Working copy missing.")
 
     append_chain_of_custody(
@@ -294,8 +315,8 @@ def download_evidence(
         resource_id=ev.evidence_uid,
     )
     db.commit()
-    return FileResponse(
-        path=work_path,
+    return storage_file_response(
+        work_path,
         filename=ev.original_filename,
         media_type=ev.mime_type,
         headers={"X-Content-Type-Options": "nosniff"},
@@ -314,8 +335,7 @@ def decrypt_evidence_download(
         raise HTTPException(status_code=404, detail="Evidence not found.")
     if not ev.is_encrypted or not ev.encrypted_path:
         raise HTTPException(status_code=400, detail="This evidence file does not have an encrypted copy.")
-    enc_path = Path(ev.encrypted_path)
-    if not enc_path.exists():
+    if not storage_file_exists(ev.encrypted_path):
         raise HTTPException(status_code=404, detail="Encrypted artifact missing.")
 
     try:
@@ -325,9 +345,12 @@ def decrypt_evidence_download(
             password=payload.password,
             recovery_key=payload.recovery_key,
         )
-        plaintext = decrypt_file_aes_gcm(enc_path, dek)
-    except Exception as exc:
-        raise HTTPException(status_code=403, detail=f"Decryption failed: {exc}")
+        with materialize_storage_path(ev.encrypted_path) as enc_path:
+            plaintext = decrypt_file_aes_gcm(enc_path, dek)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Encrypted artifact missing.") from exc
+    except (InvalidTag, ValueError) as exc:
+        raise HTTPException(status_code=403, detail=f"Decryption failed: {exc}") from exc
 
     append_chain_of_custody(
         db,
@@ -356,15 +379,16 @@ def verify_evidence_hash(
     if not ev:
         raise HTTPException(status_code=404, detail="Evidence not found.")
 
-    orig_path = Path(ev.original_path)
-    work_path = Path(ev.working_path or ev.original_path)
-    if not orig_path.exists() or not work_path.exists():
+    if not storage_file_exists(ev.original_path) or not storage_file_exists(ev.working_path or ev.original_path):
         ev.integrity_status = "Corrupted"
         db.commit()
-        return {"verified": False, "integrity_status": "Corrupted", "reason": "Original or working file missing on disk."}
+        return {"verified": False, "integrity_status": "Corrupted", "reason": "Original or working file missing from storage."}
 
     recorded_orig = next((h for h in ev.hashes if h.copy_type == "original"), None)
-    match, current_orig, current_work = verify_copy_integrity(orig_path, work_path)
+    with ExitStack() as stack:
+        orig_path = stack.enter_context(materialize_storage_path(ev.original_path))
+        work_path = stack.enter_context(materialize_storage_path(ev.working_path or ev.original_path))
+        match, current_orig, current_work = verify_copy_integrity(orig_path, work_path)
     orig_matches_baseline = bool(recorded_orig and recorded_orig.sha256_hash == current_orig["sha256"])
 
     verified = match and orig_matches_baseline

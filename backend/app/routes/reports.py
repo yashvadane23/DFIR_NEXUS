@@ -3,7 +3,6 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.audit.service import append_audit_log, append_chain_of_custody
@@ -17,6 +16,12 @@ from app.reports.generator import generate_case_report
 from app.schemas.common import ReportGenerateRequest, RevokeCertificateRequest
 from app.security.auth import get_current_user, require_roles
 from app.security.crypto_signing import verify_digital_signature
+from app.services.s3_storage import (
+    is_remote_storage_path,
+    materialize_storage_path,
+    storage_file_exists,
+    storage_file_response,
+)
 
 router = APIRouter(tags=["Reports & Certificates"])
 
@@ -89,8 +94,7 @@ def download_report(
     rep = db.query(Report).filter(Report.report_uid == report_uid).first()
     if not rep:
         raise HTTPException(status_code=404, detail="Report not found.")
-    path = Path(rep.file_path)
-    if not path.exists():
+    if not storage_file_exists(rep.file_path):
         raise HTTPException(status_code=404, detail="Report file missing from storage.")
     mime_map = {
         "pdf": "application/pdf",
@@ -98,7 +102,12 @@ def download_report(
         "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     }
-    return FileResponse(path=path, filename=path.name, media_type=mime_map.get(rep.report_format, "application/octet-stream"))
+    filename = rep.file_path.rsplit("/", 1)[-1] if is_remote_storage_path(rep.file_path) else Path(rep.file_path).name
+    return storage_file_response(
+        rep.file_path,
+        filename=filename,
+        media_type=mime_map.get(rep.report_format, "application/octet-stream"),
+    )
 
 
 @router.get("/reports/{report_uid}/verify")
@@ -110,11 +119,11 @@ def verify_report(
     rep = db.query(Report).filter(Report.report_uid == report_uid).first()
     if not rep:
         raise HTTPException(status_code=404, detail="Report not found.")
-    path = Path(rep.file_path)
-    if not path.exists():
+    if not storage_file_exists(rep.file_path):
         return {"report_uid": report_uid, "file_present": False, "integrity_valid": False, "signature_valid": False}
 
-    actual_sha256 = compute_file_hashes(path)["sha256"]
+    with materialize_storage_path(rep.file_path) as local_path:
+        actual_sha256 = compute_file_hashes(local_path)["sha256"]
     integrity_valid = actual_sha256 == rep.report_sha256
     sig = db.query(DigitalSignature).filter(DigitalSignature.id == rep.signature_id).first() if rep.signature_id else None
     signature_valid = verify_digital_signature(sig, actual_sha256) if sig else False
@@ -191,10 +200,10 @@ def download_certificate(
     cert = db.query(Certificate).filter(Certificate.certificate_uid == certificate_uid).first()
     if not cert:
         raise HTTPException(status_code=404, detail="Certificate not found.")
-    pdf_path = Path(cert.pdf_path)
-    if not pdf_path.exists():
+    if not storage_file_exists(cert.pdf_path):
         raise HTTPException(status_code=404, detail="Certificate PDF missing.")
-    return FileResponse(path=pdf_path, filename=pdf_path.name, media_type="application/pdf")
+    filename = cert.pdf_path.rsplit("/", 1)[-1] if is_remote_storage_path(cert.pdf_path) else Path(cert.pdf_path).name
+    return storage_file_response(cert.pdf_path, filename=filename, media_type="application/pdf")
 
 
 @router.get("/certificates/verify/{identifier}")

@@ -24,6 +24,7 @@ from app.models.forensic import ChainOfCustody, StorageRecord, TimelineEvent
 from app.models.reporting import Report
 from app.security.crypto_signing import sign_artifact_digest
 from app.security.path_guard import ensure_within_directory
+from app.services.s3_storage import remove_local_file, store_local_file
 
 
 def _collect_case_report_data(db: Session, case: Case, investigator: User) -> Dict[str, Any]:
@@ -428,13 +429,14 @@ def generate_case_report(db: Session, *, case: Case, generator: User, report_for
         target_uid=report_uid,
         target_sha256=report_sha256,
     )
+    stored_path = store_local_file(out_path)
 
     rep = Report(
         report_uid=report_uid,
         case_id=case.id,
         generated_by_id=generator.id,
         report_format=fmt,
-        file_path=str(out_path),
+        file_path=stored_path,
         file_size_bytes=out_path.stat().st_size,
         report_sha256=report_sha256,
         signature_id=sig.id,
@@ -446,7 +448,7 @@ def generate_case_report(db: Session, *, case: Case, generator: User, report_for
         StorageRecord(
             case_id=case.id,
             record_type="report",
-            file_path=str(out_path),
+            file_path=stored_path,
             original_size_bytes=rep.file_size_bytes,
             stored_size_bytes=rep.file_size_bytes,
         )
@@ -470,4 +472,6 @@ def generate_case_report(db: Session, *, case: Case, generator: User, report_for
         details={"case_code": case.case_code, "format": fmt, "sha256": report_sha256},
     )
     db.flush()
+    if stored_path != str(out_path):
+        remove_local_file(out_path)
     return rep

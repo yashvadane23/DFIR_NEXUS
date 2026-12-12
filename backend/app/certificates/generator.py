@@ -21,6 +21,7 @@ from app.models.forensic import StorageRecord
 from app.models.reporting import Certificate, Report
 from app.security.crypto_signing import sign_artifact_digest
 from app.security.path_guard import ensure_within_directory
+from app.services.s3_storage import remove_local_file, store_local_file
 
 
 def _compute_case_merkle_sha256(db: Session, case_id: int) -> tuple[int, str]:
@@ -152,6 +153,8 @@ def issue_case_certificate(
         "It does not independently guarantee legal admissibility or validate investigative conclusions outside judicial review.",
     )
     c.save()
+    pdf_size = pdf_path.stat().st_size
+    stored_pdf_path = store_local_file(pdf_path)
 
     try:
         qr_tmp_path.unlink(missing_ok=True)
@@ -166,7 +169,7 @@ def issue_case_certificate(
         signature_id=sig.id,
         evidence_count=ev_count,
         primary_sha256=primary_sha256,
-        pdf_path=str(pdf_path),
+        pdf_path=stored_pdf_path,
         qr_payload=qr_payload,
         status="Valid",
         issued_at=issued_at,
@@ -178,9 +181,9 @@ def issue_case_certificate(
         StorageRecord(
             case_id=case.id,
             record_type="certificate",
-            file_path=str(pdf_path),
-            original_size_bytes=pdf_path.stat().st_size,
-            stored_size_bytes=pdf_path.stat().st_size,
+            file_path=stored_pdf_path,
+            original_size_bytes=pdf_size,
+            stored_size_bytes=pdf_size,
         )
     )
     append_chain_of_custody(
@@ -202,4 +205,6 @@ def issue_case_certificate(
         details={"case_code": case.case_code, "primary_sha256": primary_sha256},
     )
     db.flush()
+    if stored_pdf_path != str(pdf_path):
+        remove_local_file(pdf_path)
     return cert

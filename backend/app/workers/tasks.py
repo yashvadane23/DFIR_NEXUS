@@ -1,5 +1,4 @@
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import List, Dict, Any
 
 from app.audit.service import audit_chain_lock, append_audit_log, append_chain_of_custody
@@ -47,7 +46,7 @@ def execute_queued_case(queue_id: int, staged_files: List[Dict[str, str]], user_
                 db.commit()
                 return {"status": "paused", "queue_id": queue_id, "processed_files": processed_count}
 
-            staged_path = Path(item["staged_path"])
+            staged_path = item["staged_path"]
             original_name = item["original_filename"]
             with audit_chain_lock:
                 process_single_evidence_file(

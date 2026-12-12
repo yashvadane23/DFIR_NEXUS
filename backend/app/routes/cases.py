@@ -1,9 +1,9 @@
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session, joinedload
 
 from app.audit.service import append_audit_log, append_chain_of_custody
@@ -20,6 +20,14 @@ from app.models.learning import SystemSetting
 from app.schemas.common import CaseCreateRequest, CaseUpdateRequest
 from app.security.auth import get_current_user, require_roles
 from app.security.path_guard import ensure_within_directory
+from app.services.s3_storage import (
+    materialize_storage_path,
+    storage_file_exists,
+    storage_file_name,
+    storage_file_response,
+    remove_local_file,
+    store_local_file,
+)
 
 router = APIRouter(prefix="/cases", tags=["Case Management"])
 
@@ -175,7 +183,7 @@ def get_case(
         {
             "id": s.id,
             "record_type": s.record_type,
-            "file_path": Path(s.file_path).name,
+            "file_path": storage_file_name(s.file_path),
             "original_size_bytes": s.original_size_bytes,
             "stored_size_bytes": s.stored_size_bytes,
             "compression_ratio": s.compression_ratio,
@@ -259,20 +267,26 @@ def compress_case_evidence(
     if not evidences:
         raise HTTPException(status_code=400, detail="No evidence files in this case to compress.")
 
-    source_files = []
-    for ev in evidences:
-        wp = Path(ev.working_path or ev.original_path)
-        if wp.exists():
-            source_files.append((wp, f"{ev.category.replace(' / ', '_')}/{ev.evidence_uid}_{ev.safe_filename}"))
-
     arch_name = f"{case.case_code}_CASE_ARCHIVE_{uuid.uuid4().hex[:6].upper()}.zip"
     arch_path = ensure_within_directory(settings.archives_dir, settings.archives_dir / arch_name)
-    comp = create_case_zip_archive(source_files, arch_path)
+    with ExitStack() as storage_stack:
+        source_files = []
+        for ev in evidences:
+            storage_path = ev.working_path or ev.original_path
+            if storage_file_exists(storage_path):
+                local_path = storage_stack.enter_context(materialize_storage_path(storage_path))
+                source_files.append(
+                    (local_path, f"{ev.category.replace(' / ', '_')}/{ev.evidence_uid}_{ev.safe_filename}")
+                )
+        if not source_files:
+            raise HTTPException(status_code=400, detail="No available evidence files in this case to compress.")
+        comp = create_case_zip_archive(source_files, arch_path)
 
+    stored_archive_path = store_local_file(arch_path)
     rec = StorageRecord(
         case_id=case.id,
         record_type="archive",
-        file_path=str(comp.archive_path),
+        file_path=stored_archive_path,
         original_size_bytes=comp.original_size_bytes,
         stored_size_bytes=comp.compressed_size_bytes,
         compression_ratio=comp.compression_ratio,
@@ -287,6 +301,8 @@ def compress_case_evidence(
         details=f"Created ZIP archive {arch_name} ({comp.file_count} files, {comp.compression_ratio}% reduction). Original evidence preserved unmodified.",
     )
     db.commit()
+    if stored_archive_path != str(arch_path):
+        remove_local_file(arch_path)
 
     return {
         "archive_filename": arch_name,
@@ -307,10 +323,17 @@ def download_case_archive(
     case = db.query(Case).filter(Case.id == case_id).first()
     if not case or not archive_filename.startswith(case.case_code):
         raise HTTPException(status_code=404, detail="Archive not found.")
-    arch_path = ensure_within_directory(settings.archives_dir, settings.archives_dir / Path(archive_filename).name)
-    if not arch_path.exists():
+    safe_archive_name = Path(archive_filename).name
+    archive_record = (
+        db.query(StorageRecord)
+        .filter(StorageRecord.case_id == case.id, StorageRecord.record_type == "archive")
+        .order_by(StorageRecord.id.desc())
+        .all()
+    )
+    record = next((row for row in archive_record if storage_file_name(row.file_path) == safe_archive_name), None)
+    if not record or not storage_file_exists(record.file_path):
         raise HTTPException(status_code=404, detail="Archive file missing.")
-    return FileResponse(path=arch_path, filename=arch_path.name, media_type="application/zip")
+    return storage_file_response(record.file_path, filename=safe_archive_name, media_type="application/zip")
 
 
 @router.post("/{case_id}/archive")
